@@ -1,26 +1,40 @@
 /**
  * Outbound transactional email.
  *
- * One seam, one provider behind it. Postmark since 2026-09-20.
+ * One seam, two providers behind it, whichever is credentialed.
  *
- * Resend -> SendGrid -> Postmark, all in one day. Resend wants an MX
- * record on a `send` subdomain. SendGrid no longer has a free tier at
- * all: the 60 day trial ends and the account drops to 0 emails/month.
- * Postmark's Developer plan is 100 emails/month with no expiry, and it
- * authenticates with a DKIM TXT plus a Return-Path CNAME and no MX, so
- * payranker.io stays on Namecheap Email Forwarding and the forwarding
- * Caroline relies on for hello@payranker.io keeps working.
+ * Resend -> SendGrid -> Postmark, all in one day, then back to Resend as
+ * a second option on 2026-11-22. The history is worth keeping because it
+ * explains the shape:
  *
- * Two provider swaps have now touched only this function and none of the
- * five call sites. That is the whole point of the file.
+ *   SendGrid  no longer has a free tier at all — the 60 day trial ends
+ *             and the account drops to 0 emails/month.
+ *   Postmark  Developer plan is 100 emails/month with no expiry and
+ *             needs only a DKIM TXT plus a Return-Path CNAME, no MX, so
+ *             Namecheap Email Forwarding for hello@payranker.io keeps
+ *             working. It is the better fit — but it needs an account
+ *             nobody has created yet.
+ *   Resend    needs an MX and a TXT on a `send.` subdomain (which does
+ *             NOT disturb forwarding on the root) and there is already a
+ *             live account. Its free plan caps the number of DOMAINS,
+ *             which is the actual constraint here, not the send volume.
  *
- * Env:
+ * Resend is tried first purely because a working key exists for it. If
+ * POSTMARK_SERVER_TOKEN is ever set, drop RESEND_API_KEY and this file
+ * switches back with no other change anywhere.
+ *
+ * Three provider swaps have now touched only this file and none of the
+ * three call sites. That is the whole point of it.
+ *
+ * Env (set EMAIL_FROM plus exactly one of the two keys):
+ *   RESEND_API_KEY        — "re_…", from resend.com/api-keys.
  *   POSTMARK_SERVER_TOKEN — Server API token, from the Server's API
  *                           Tokens tab. NOT the Account API token.
  *   EMAIL_FROM            — "PayRanker <hello@payranker.io>", or a bare
- *                           address. Must match a confirmed Sender
- *                           Signature (or a verified domain) EXACTLY,
- *                           or Postmark rejects with ErrorCode 400/401.
+ *                           address. The domain must be verified with
+ *                           whichever provider is active, or the send is
+ *                           rejected — Postmark with ErrorCode 400/401,
+ *                           Resend with a 403.
  */
 
 export interface SendResult {
@@ -39,7 +53,29 @@ export interface SendResult {
  * safe to report to a client without leaking whether an account exists.
  */
 export function isEmailConfigured(): boolean {
-  return Boolean(serverToken() && fromAddress());
+  return Boolean(activeProvider() && fromAddress());
+}
+
+/**
+ * Which provider has credentials, or null if none does.
+ *
+ * Resend first only because a working key exists for that account.
+ * There is no fallback chain on purpose: trying the second provider
+ * after the first returns an error would turn a misconfigured sender
+ * into duplicate deliveries, and a reset email sent twice means two
+ * live tokens for one request.
+ */
+function activeProvider(): "resend" | "postmark" | null {
+  if (resendKey()) return "resend";
+  if (serverToken()) return "postmark";
+  return null;
+}
+
+// Same trimming rationale as the Postmark token below: a trailing
+// newline from `vercel env add` becomes a bare 401 that reads exactly
+// like a wrong key.
+function resendKey(): string {
+  return (process.env.RESEND_API_KEY || "").trim();
 }
 
 // Trimmed because the token goes into a header verbatim. A trailing
@@ -90,18 +126,86 @@ function describeFailure(code: number | undefined, status: number): string {
   }
 }
 
-export async function sendEmail(opts: {
+export interface SendOptions {
   to: string;
   subject: string;
   html: string;
   text?: string;
-}): Promise<SendResult> {
-  const token = serverToken();
+}
+
+export async function sendEmail(opts: SendOptions): Promise<SendResult> {
   const from = fromAddress();
-  if (!token || !from) {
+  const which = activeProvider();
+  if (!which || !from) {
     return { sent: false, configured: false, error: "email not configured" };
   }
+  return which === "resend"
+    ? sendViaResend(opts, resendKey(), from)
+    : sendViaPostmark(opts, serverToken(), from);
+}
 
+/**
+ * Resend's errors are a `name` plus a human message. The ones that bite
+ * are `validation_error` for an unverified sending domain and a 403 for
+ * the free plan's "you may only send to your own address" rule, both of
+ * which look like success-shaped 200s to nobody — they are real HTTP
+ * failures, so status alone is enough to branch on.
+ */
+async function sendViaResend(
+  opts: SendOptions,
+  key: string,
+  from: string
+): Promise<SendResult> {
+  try {
+    const res = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${key}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        from,
+        to: [opts.to],
+        subject: opts.subject,
+        html: opts.html,
+        ...(opts.text ? { text: opts.text } : {}),
+      }),
+    });
+    const body = (await res.json().catch(() => null)) as
+      | { id?: string; name?: string; message?: string }
+      | null;
+
+    if (res.ok && body?.id) return { sent: true, configured: true };
+
+    console.error(
+      "resend error:",
+      res.status,
+      body?.name,
+      (body?.message || "").slice(0, 300)
+    );
+    return {
+      sent: false,
+      configured: true,
+      // The message is Resend's own and can name the recipient, so it is
+      // logged above but never returned to a caller that might surface
+      // it — same reasoning as the Postmark 406 case.
+      error:
+        res.status === 403
+          ? "sending domain not verified for this Resend account"
+          : `resend ${body?.name || res.status}`,
+    };
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    console.error("resend send failed:", msg);
+    return { sent: false, configured: true, error: msg };
+  }
+}
+
+async function sendViaPostmark(
+  opts: SendOptions,
+  token: string,
+  from: string
+): Promise<SendResult> {
   try {
     const res = await fetch("https://api.postmarkapp.com/email", {
       method: "POST",
