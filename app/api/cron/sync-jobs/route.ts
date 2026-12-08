@@ -97,6 +97,25 @@ const REQUEST_SPACING_MS = 1_100;
  */
 const RESULTS_PER_PAGE = 50;
 /**
+ * Search radius around Chicago. Adzuna's default is tight enough to clip
+ * most of the metro, and that had been quietly throttling the launch
+ * vertical for months: "home health aide" returned 13 postings in total
+ * at the default and 107 at 25. I read that 13 twice as thin supply and
+ * noted it as a quirk of the term. It was the radius.
+ *
+ * Measured 2026-12-07, count at default vs 25:
+ *   home health aide              13 ->   107
+ *   caregiver                    638 -> 1,699
+ *   certified nursing assistant   70 ->   268
+ *
+ * 25 and not more. At 40 the results reach Chesterton and Michigan City,
+ * Indiana — an hour each way, and this workforce is largely transit
+ * dependent, so those are not jobs anyone here can take. 25 holds the
+ * metro proper: Melrose Park, Morton Grove, Palos Heights, Alsip,
+ * Elmhurst, Schiller Park. Widen it only alongside a commute filter.
+ */
+const SEARCH_DISTANCE = 25;
+/**
  * Apply links verified per run, subject to the deadline below.
  *
  * Raised from 120 on 2026-12-07, once the sweep actually started running
@@ -375,6 +394,7 @@ export async function GET(req: Request) {
           `https://api.adzuna.com/v1/api/jobs/us/search/${page}?app_id=${appId}&app_key=${appKey}` +
           `&results_per_page=${RESULTS_PER_PAGE}&where=${encodeURIComponent("Chicago")}` +
           `&what=${encodeURIComponent(what)}&max_days_old=30` +
+          `&distance=${SEARCH_DISTANCE}` +
           // Newest first. Without this Adzuna orders by relevance, and
           // since we only pull PAGES_PER_TERM pages per occupation the
           // new postings never surfaced: page 1 of "caregiver" by
