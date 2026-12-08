@@ -386,7 +386,16 @@ export async function GET(req: Request) {
   let firstPageSignature: string | null = null;
   const lastRequestAt = { at: 0 };
 
-  outer: for (const { what, vertical } of SEARCHES) {
+  // The pull stops dead when PULL_BUDGET_MS runs out, which starves
+  // whatever sits at the end of SEARCHES — and it is the same end every
+  // day, so those occupations would simply never sync. The 12-07 run
+  // reached 55 of 81 pages, so a third of the list went untouched.
+  // Starting at a different offset each day moves the starvation around
+  // instead of always taking it out on the same people's jobs.
+  const rotation = Math.floor(Date.now() / 86_400_000) % SEARCHES.length;
+  const rotated = SEARCHES.slice(rotation).concat(SEARCHES.slice(0, rotation));
+
+  outer: for (const { what, vertical } of rotated) {
     for (let page = 1; page <= PAGES_PER_TERM; page++) {
       if (Date.now() - startedAt > PULL_BUDGET_MS) { budgetHit = true; break outer; }
       {
@@ -526,13 +535,17 @@ export async function GET(req: Request) {
   // What would genuinely waste the attempt is having no time left, and
   // budgetHit is the honest test for that. The sweep also carries its own
   // deadline, so it stops cleanly rather than being killed mid-flight.
-  const linkCheck = budgetHit
-    ? { checked: 0, gone: 0, blocked: 0, inconclusive: 0, ranOutOfTime: false }
-    : await retireGonePostings(
-        LINK_CHECKS_PER_RUN,
-        now,
-        startedAt + RUN_DEADLINE_MS
-      );
+  // No boolean gate at all. The sweep's own deadline is the honest test:
+  // given time it works, given none it returns zero checks immediately.
+  // Gating it on a flag is what broke it for fourteen days, and
+  // budgetHit would have broken it the same way — a richer pull fills
+  // the budget, budgetHit sticks on, and the sweep silently stops again.
+  // Any condition that can get stuck on is the wrong shape here.
+  const linkCheck = await retireGonePostings(
+    LINK_CHECKS_PER_RUN,
+    now,
+    startedAt + RUN_DEADLINE_MS
+  );
 
   // The previous run's fingerprint, to tell a repeating feed from one we
   // are simply caught up with.
@@ -583,7 +596,7 @@ export async function GET(req: Request) {
   const openNow = await prisma.job.count({ where: { isActive: true } });
   const summary = {
     created, refreshed, fetched, retiredStale, retiredUnsourced, openNow,
-    budgetHit, pagesOk, pagesThrottled, pagesErrored, failureDetail, degraded,
+    budgetHit, rotation, pagesOk, pagesThrottled, pagesErrored, failureDetail, degraded,
     firstPageSignature,
     linkChecked: linkCheck.checked,
     linkGone: linkCheck.gone,
