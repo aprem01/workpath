@@ -96,8 +96,20 @@ const REQUEST_SPACING_MS = 1_100;
  * `count` on page 1 says how many exist.
  */
 const RESULTS_PER_PAGE = 50;
-/** Apply links verified per run, subject to the deadline below. */
-const LINK_CHECKS_PER_RUN = 120;
+/**
+ * Apply links verified per run, subject to the deadline below.
+ *
+ * Raised from 120 on 2026-12-07, once the sweep actually started running
+ * and the headroom could be measured rather than guessed: a full run
+ * with a clean pull and 120 checks finished in 153s against the 265s
+ * deadline. 300 checks costs about 105s of sweep and lands near 215s,
+ * and the sweep's own deadline stops it cleanly if a slow pull eats the
+ * margin — `linkRanOutOfTime` in the summary says when that happens.
+ *
+ * It needs the throughput. The first two sweeps retired 95 dead links
+ * out of 240 checked, and the backlog is the whole active table.
+ */
+const LINK_CHECKS_PER_RUN = 300;
 /**
  * Link checks hit www.adzuna.com, not the API, so they do not share the
  * API's rate limit and need less spacing — still spaced, to stay polite.
