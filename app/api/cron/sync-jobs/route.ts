@@ -82,6 +82,20 @@ const PULL_BUDGET_MS = 230_000;
  * taken as the end of the data.
  */
 const REQUEST_SPACING_MS = 1_100;
+/**
+ * Page size asked of Adzuna, and therefore the test for "this was the
+ * last page". A page that comes back SHORT cannot have more behind it,
+ * so paging on only buys an empty response at the cost of a request
+ * against the rate limit that is already rejecting pages.
+ *
+ * This matters more than it sounds. Most occupations here are nowhere
+ * near 150 postings in Chicago: "home health aide" returns 13 in total,
+ * so pages 2 and 3 were pure waste, and the loop only stopped once a
+ * page came back completely empty. Roughly a third of the run's requests
+ * were spent discovering emptiness we had already been told about — the
+ * `count` on page 1 says how many exist.
+ */
+const RESULTS_PER_PAGE = 50;
 /** Apply links verified per run, subject to the deadline below. */
 const LINK_CHECKS_PER_RUN = 120;
 /**
@@ -103,7 +117,12 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 type PageOutcome =
   | { ok: true; results: Record<string, unknown>[]; sourceCount: number | null }
-  | { ok: false; reason: "throttled" | "error" };
+  // `detail` is what the run summary was missing: every failure was
+  // recorded as the single word "error", so fourteen days of degraded
+  // runs could not say whether Adzuna was returning 400s, 500s or simply
+  // timing out. Carry the HTTP status, or the exception name when the
+  // request never produced a response.
+  | { ok: false; reason: "throttled" | "error"; detail: string };
 
 async function fetchPage(url: string, lastRequestAt: { at: number }): Promise<PageOutcome> {
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
@@ -124,7 +143,7 @@ async function fetchPage(url: string, lastRequestAt: { at: number }): Promise<Pa
         await sleep(REQUEST_SPACING_MS * (attempt + 2));
         continue;
       }
-      if (!res.ok) return { ok: false, reason: "error" };
+      if (!res.ok) return { ok: false, reason: "error", detail: `http_${res.status}` };
       const body = (await res.json()) as {
         results?: Record<string, unknown>[];
         count?: number;
@@ -134,12 +153,17 @@ async function fetchPage(url: string, lastRequestAt: { at: number }): Promise<Pa
         results: body.results ?? [],
         sourceCount: typeof body.count === "number" ? body.count : null,
       };
-    } catch {
-      if (attempt === MAX_RETRIES) return { ok: false, reason: "error" };
+    } catch (e) {
+      if (attempt === MAX_RETRIES) {
+        // A timeout surfaces as TimeoutError / AbortError here, which is
+        // a different problem from a 4xx and needs saying so.
+        const name = e instanceof Error ? e.name || "Error" : "Error";
+        return { ok: false, reason: "error", detail: name };
+      }
       await sleep(REQUEST_SPACING_MS);
     }
   }
-  return { ok: false, reason: "throttled" };
+  return { ok: false, reason: "throttled", detail: "http_429" };
 }
 
 const SKILL_TERMS = [
@@ -320,6 +344,8 @@ export async function GET(req: Request) {
   let pagesOk = 0;
   let pagesThrottled = 0;
   let pagesErrored = 0;
+  /** How each rejected page failed, e.g. { http_429: 9, TimeoutError: 2 }. */
+  const failureDetail: Record<string, number> = {};
   // How many postings the source actually handed us. "created: 0" is only
   // meaningful next to this: 0 created out of 3,080 fetched means the feed
   // repeated itself, 0 out of 4,950 would mean the create path is broken.
@@ -335,7 +361,7 @@ export async function GET(req: Request) {
       {
         const url =
           `https://api.adzuna.com/v1/api/jobs/us/search/${page}?app_id=${appId}&app_key=${appKey}` +
-          `&results_per_page=50&where=${encodeURIComponent("Chicago")}` +
+          `&results_per_page=${RESULTS_PER_PAGE}&where=${encodeURIComponent("Chicago")}` +
           `&what=${encodeURIComponent(what)}&max_days_old=30` +
           // Newest first. Without this Adzuna orders by relevance, and
           // since we only pull PAGES_PER_TERM pages per occupation the
@@ -351,6 +377,7 @@ export async function GET(req: Request) {
           // paging this occupation, but never let it look like success.
           if (outcome.reason === "throttled") pagesThrottled++;
           else pagesErrored++;
+          failureDetail[outcome.detail] = (failureDetail[outcome.detail] ?? 0) + 1;
           break;
         }
         pagesOk++;
@@ -421,6 +448,10 @@ export async function GET(req: Request) {
           });
           created++;
         }
+        // A short page is the last page. Asking for the next one buys an
+        // empty response and spends a request against a rate limit that
+        // is already rejecting pages — see RESULTS_PER_PAGE.
+        if (results.length < RESULTS_PER_PAGE) break;
       }
     }
   }
@@ -445,10 +476,25 @@ export async function GET(req: Request) {
     data: { isActive: false, closedAt: now, closedReason: "retired: no verifiable source" },
   });
 
-  // Validate apply links only when the pull was clean. A degraded run has
-  // already shown the network is against us, and a blocked check would
-  // read as inconclusive anyway.
-  const linkCheck = degraded
+  // The link sweep does NOT share the retirement gate above, and tying it
+  // to `degraded` was a bug: Adzuna errors at least one search page on
+  // essentially every run, so `degraded` is true every day and the sweep
+  // never ran once between 2026-11-22 and 2026-12-07 — fourteen runs,
+  // `linkChecked: 0` on all of them, while inventory doubled to 12,227
+  // unchecked postings.
+  //
+  // The two gates answer different questions. Staleness retirement infers
+  // death from ABSENCE ("the feed stopped returning it"), so it needs a
+  // complete pull or it deactivates live jobs. The sweep asks each apply
+  // URL directly and retires only on an explicit 404/410, counting
+  // everything else — including a failure to connect — as inconclusive.
+  // A broken Adzuna *search* page says nothing about whether a given
+  // *posting* URL still resolves, so it is no reason to skip asking.
+  //
+  // What would genuinely waste the attempt is having no time left, and
+  // budgetHit is the honest test for that. The sweep also carries its own
+  // deadline, so it stops cleanly rather than being killed mid-flight.
+  const linkCheck = budgetHit
     ? { checked: 0, gone: 0, blocked: 0, inconclusive: 0, ranOutOfTime: false }
     : await retireGonePostings(
         LINK_CHECKS_PER_RUN,
@@ -505,7 +551,7 @@ export async function GET(req: Request) {
   const openNow = await prisma.job.count({ where: { isActive: true } });
   const summary = {
     created, refreshed, fetched, retiredStale, retiredUnsourced, openNow,
-    budgetHit, pagesOk, pagesThrottled, pagesErrored, degraded,
+    budgetHit, pagesOk, pagesThrottled, pagesErrored, failureDetail, degraded,
     firstPageSignature,
     linkChecked: linkCheck.checked,
     linkGone: linkCheck.gone,
